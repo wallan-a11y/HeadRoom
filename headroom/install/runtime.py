@@ -207,13 +207,33 @@ def _write_pid(profile: str, pid: int) -> None:
     path.write_text(str(pid))
 
 
+def _agent_pid_path(profile: str) -> Path:
+    return pid_path(profile).with_name("agent.pid")
+
+
+def _write_agent_pid(profile: str, pid: int) -> None:
+    path = _agent_pid_path(profile)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(str(pid))
+
+
 def _read_pid(profile: str) -> int | None:
     path = pid_path(profile)
     if not path.exists():
         return None
     try:
         return int(path.read_text().strip())
-    except ValueError:
+    except (OSError, ValueError):
+        return None
+
+
+def _read_agent_pid(profile: str) -> int | None:
+    path = _agent_pid_path(profile)
+    if not path.exists():
+        return None
+    try:
+        return int(path.read_text().strip())
+    except (OSError, ValueError):
         return None
 
 
@@ -221,6 +241,27 @@ def _clear_pid(profile: str) -> None:
     path = pid_path(profile)
     if path.exists():
         path.unlink()
+
+
+def _clear_agent_pid(profile: str) -> None:
+    path = _agent_pid_path(profile)
+    if path.exists():
+        path.unlink()
+
+
+def _terminate_pid(pid: int, *, process_group: bool = False) -> None:
+    try:
+        if process_group and not _is_windows():
+            os.killpg(pid, signal.SIGTERM)
+        else:
+            os.kill(pid, signal.SIGTERM)
+    except (OSError, SystemError):
+        if not process_group:
+            return
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except (OSError, SystemError):
+            return
 
 
 @contextmanager
@@ -302,6 +343,7 @@ def run_foreground(manifest: DeploymentManifest) -> int:
             return proc.wait()
         finally:
             _clear_pid(manifest.profile)
+            _clear_agent_pid(manifest.profile)
 
 
 def start_detached_agent(profile: str) -> subprocess.Popen[str]:
@@ -330,6 +372,7 @@ def start_detached_agent(profile: str) -> subprocess.Popen[str]:
         # leaking one fd per `headroom install start` and lets the log file
         # be rotated. Wrapped in try/finally so a Popen failure can't leak.
         log_file.close()
+    _write_agent_pid(profile, proc.pid)
     return proc
 
 
@@ -371,15 +414,15 @@ def stop_runtime(manifest: DeploymentManifest) -> None:
         )
         return
 
+    agent_pid = _read_agent_pid(manifest.profile)
+    if agent_pid is not None:
+        _terminate_pid(agent_pid, process_group=True)
+
     pid = _read_pid(manifest.profile)
-    if pid is None:
-        return
-    try:
-        os.kill(pid, signal.SIGTERM)
-    except (OSError, SystemError):
-        # SystemError covers the Windows WinError 87 surfacing described in #1544.
-        pass
+    if pid is not None and pid != agent_pid:
+        _terminate_pid(pid)
     _clear_pid(manifest.profile)
+    _clear_agent_pid(manifest.profile)
 
 
 def wait_ready(manifest: DeploymentManifest, timeout_seconds: int = 30) -> bool:
@@ -404,13 +447,12 @@ def runtime_status(manifest: DeploymentManifest) -> str:
         if manifest.container_name in result.stdout.splitlines():
             return "running"
         return "stopped"
-    pid = _read_pid(manifest.profile)
-    if pid is None:
-        return "stopped"
-    # Windows-safe liveness probe: a bare os.kill(pid, 0) here raised WinError 87
-    # as a SystemError against the detached agent, crashing status and taking the
-    # live proxy down with it (#1544).
-    return "running" if pid_alive(pid) else "stopped"
+    # The detached supervisor and foreground runner have separate lifetimes.
+    # Either live PID means the deployment is still active.
+    for pid in (_read_agent_pid(manifest.profile), _read_pid(manifest.profile)):
+        if pid is not None and pid_alive(pid):
+            return "running"
+    return "stopped"
 
 
 def detect_current_deployment() -> tuple[DeploymentManifest | None, str]:

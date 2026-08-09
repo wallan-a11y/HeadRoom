@@ -409,6 +409,13 @@ def dashboard(port: int, no_open: bool) -> None:
     ),
 )
 @click.option(
+    "--compression-timeout-seconds",
+    type=click.FloatRange(min=0.001),
+    default=None,
+    envvar="HEADROOM_COMPRESSION_TIMEOUT_SECONDS",
+    help="Compression deadline in seconds (default: 30).",
+)
+@click.option(
     "--connect-timeout-seconds",
     type=click.IntRange(min=1, max=300),
     default=None,
@@ -943,6 +950,7 @@ def proxy(
     retry_base_delay_ms: int | None,
     retry_max_delay_ms: int | None,
     request_timeout_seconds: int | None,
+    compression_timeout_seconds: float | None,
     connect_timeout_seconds: int | None,
     anthropic_buffered_request_timeout_seconds: int | None,
     anthropic_pre_upstream_concurrency: int | None,
@@ -1017,6 +1025,12 @@ def proxy(
     Usage with OpenAI-compatible clients:
         OPENAI_BASE_URL=http://localhost:8787/v1 your-app
     """
+    # Proxy modules resolve the compression deadline at import time. The CLI
+    # module imports the server lazily below, so apply the validated option
+    # before that import and keep every handler on the shared deadline.
+    if compression_timeout_seconds is not None:
+        os.environ["HEADROOM_COMPRESSION_TIMEOUT_SECONDS"] = str(compression_timeout_seconds)
+
     # Import here to avoid slow startup
     try:
         from headroom.proxy.server import (
